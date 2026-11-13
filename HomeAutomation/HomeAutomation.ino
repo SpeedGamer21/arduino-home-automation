@@ -34,7 +34,7 @@ IPAddress subnetMask(255, 255, 255, 0);
 #endif
 
 // Event log -> NAS (runs nas_logger.py, which writes one .txt file per day)
-IPAddress nasIP(192, 168, 1, 10);   // your NAS address
+IPAddress nasIP(10, 1, 0, 211);   // your NAS address 
 const unsigned int logPort = 5140;  // UDP port, same on both sides
 
 // Local control: the web app on the NAS sends commands to logPort on this
