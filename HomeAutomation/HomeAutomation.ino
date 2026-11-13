@@ -45,7 +45,7 @@ const unsigned int logPort = 5140;  // UDP port, same on both sides
 #endif
 
 // Relay pins
-const int relayPins[]  = {47, 43, 41, 39, 37, 35, 33, 31};
+const int relayPins[]  = {23, 25, 27, 29, 37, 35, 33, 31};
 const int switchPins[] = {44, 42, 40, 38, 36, 34, 32, 30};
 
 const int irReceiverPin = 2;

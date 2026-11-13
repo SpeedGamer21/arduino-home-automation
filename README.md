@@ -17,15 +17,35 @@ An Arduino Mega controller for 8 relays. You can switch them from wall switches,
 
 ## Hardware
 
-| Part | Pin(s) |
-|---|---|
-| Arduino Mega 2560 | — |
-| ENC28J60 Ethernet module | SPI (50–53) |
-| Relays 1–8 | 47, 43, 41, 39, 37, 35, 33, 31 |
-| Wall push buttons 1–8 (to GND, internal pull-up) | 44, 42, 40, 38, 36, 34, 32, 30 |
-| IR receiver | 2 |
-| DHT11 | 6 |
-| SSD1306 OLED (I²C, 0x3C) | SDA 20, SCL 21 |
+Board: Arduino Mega 2560.
+
+### Relays and wall switches
+
+| Relay | Type | Output to relay board | Wall switch input |
+|---|---|---|---|
+| 1 | Push (1 s pulse) | 23 | 44 |
+| 2 | Push (1 s pulse) | 25 | 42 |
+| 3 | Push (1 s pulse) | 27 | 40 |
+| 4 | Push (1 s pulse) | 29 | 38 |
+| 5 | Power (on/off) | 37 | 36 |
+| 6 | Power (on/off) | 35 | 34 |
+| 7 | Power (on/off) | 33 | 32 |
+| 8 | Power (on/off) | 31 | 30 |
+
+- Relay outputs are active LOW (LOW = on) and are held off from power-up.
+- Wall switches are push buttons wired between the pin and GND. The internal pull-up is used, so no resistor is needed.
+
+### Other modules
+
+| Part | Pin(s) | Notes |
+|---|---|---|
+| ENC28J60 Ethernet module | 50 (MISO), 51 (MOSI), 52 (SCK), 53 (CS) | Hardware SPI; CS is the EthernetENC default |
+| IR receiver | 2 | Signal |
+| DHT11 | 6 | Data |
+| SSD1306 OLED (I²C, 0x3C) | 20 (SDA), 21 (SCL) | |
+| OLED reset | 4 | Reserved by the display library even if the module has no reset pin |
+| Random seed | A15 | Leave unconnected |
+| USB serial | 0 (RX), 1 (TX) | Serial monitor, 9600 baud |
 
 > Power the ENC28J60 from its own 3.3 V regulator, or use the 5 V version of the module. It draws around 150–180 mA. Running it from the Mega's 3.3 V pin can cause lockups that no code can recover from.
 
