@@ -21,7 +21,7 @@ An Arduino Mega controller for 8 relays. You can switch them from wall switches,
 |---|---|
 | Arduino Mega 2560 | — |
 | ENC28J60 Ethernet module | SPI (50–53) |
-| Relays 1–8 | 45, 43, 41, 39, 37, 35, 33, 31 |
+| Relays 1–8 | 47, 43, 41, 39, 37, 35, 33, 31 |
 | Wall push buttons 1–8 (to GND, internal pull-up) | 44, 42, 40, 38, 36, 34, 32, 30 |
 | IR receiver | 2 |
 | DHT11 | 6 |
