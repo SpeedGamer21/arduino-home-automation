@@ -175,8 +175,36 @@ const uint16_t blynkConnectTimeout = 3000;    // TCP connect, library default is
 
 // Display timing (redraw only when something changed)
 unsigned long lastDisplayUpdate = 0;
-const unsigned long displayInterval = 2000;
+const unsigned long displayMinGap = 200;   // never redraw faster than this
 bool displayDirty = true;
+
+// Rotating pages: network -> temperature -> humidity
+enum DisplayPage : uint8_t { PAGE_NETWORK, PAGE_TEMP, PAGE_HUMIDITY, PAGE_COUNT };
+uint8_t currentPage = PAGE_NETWORK;
+uint8_t previousPage = PAGE_NETWORK;
+unsigned long lastPageChange = 0;
+const unsigned long pageInterval = 4000;
+
+// Animations (non-blocking, one frame per loop pass at most; a full frame
+// takes ~25 ms on 400 kHz I2C, so the loop still runs between frames)
+unsigned long pageEnterTime = 0;
+bool sliding = false;                       // new page slides in, old one out
+bool wasAnimating = false;
+const unsigned long slideDuration = 350;
+const unsigned long growDuration = 700;     // gauges / thermometer fill up
+const unsigned long noticePopIn = 200;      // pop-up frame zooms open
+const unsigned long animFrameGap = 35;      // ~25 fps while sliding / filling
+const unsigned long noticeFrameGap = 100;   // pop-up: rays pulse, time bar shrinks
+const unsigned long scanFrameGap = 250;     // offline: signal bar sweep
+
+// Relay pop-up (shown over the pages when a relay changes)
+enum NoticeKind : uint8_t { NOTICE_PULSE, NOTICE_ON, NOTICE_OFF };
+bool noticeActive = false;
+unsigned long noticeStart = 0;
+const unsigned long noticeDuration = 3000;
+uint8_t noticeRelay = 0;
+uint8_t noticeKind = NOTICE_ON;
+uint8_t noticeSource = 0;
 bool lastShownOnline = false;
 bool screenOn = true;               // toggled from the IR remote
 unsigned long lastIrActionTime = 0;  // repeat guard for the all-relays / screen buttons
@@ -240,9 +268,11 @@ void triggerMomentaryRelay(int relayIndex, uint8_t source) {
     // Log once per pulse, not on every re-trigger while a button is held
     if (!momentaryActive[relayIndex]) logEvent(EV_MOMENTARY, relayIndex, source, 0);
 
+    bool wasActive = momentaryActive[relayIndex];
     digitalWrite(relayPins[relayIndex], LOW);  // ON (active LOW)
     momentaryStart[relayIndex] = currentMillis;
     momentaryActive[relayIndex] = true;
+    if (!wasActive) showRelayNotice(relayIndex, NOTICE_PULSE, source);
   }
 }
 
@@ -253,6 +283,7 @@ void updateMomentaryRelays() {
     if (momentaryActive[i] && (currentMillis - momentaryStart[i] >= momentaryDuration)) {
       digitalWrite(relayPins[i], HIGH);  // OFF
       momentaryActive[i] = false;
+      if (noticeActive) displayDirty = true;  // refresh the relay strip in the pop-up
     }
   }
 }
@@ -273,6 +304,7 @@ void togglePowerRelay(int relayIndex, uint8_t source) {
   digitalWrite(relayPins[relayIndex], isRelayOn(relayIndex) ? HIGH : LOW);
   reportPowerRelay(relayIndex);
   logEvent(EV_POWER, relayIndex, source, isRelayOn(relayIndex));
+  showRelayNotice(relayIndex, isRelayOn(relayIndex) ? NOTICE_ON : NOTICE_OFF, source);
 }
 
 void setPowerRelayFromApp(int i, int value) {
@@ -280,10 +312,12 @@ void setPowerRelayFromApp(int i, int value) {
   bool on = value != 0;
 
   // Only log real changes (syncVirtual on every reconnect re-sends the same state)
-  if (on != isRelayOn(relayIndex)) logEvent(EV_POWER, relayIndex, SRC_APP, on);
+  bool changed = on != isRelayOn(relayIndex);
+  if (changed) logEvent(EV_POWER, relayIndex, SRC_APP, on);
 
   digitalWrite(relayPins[relayIndex], on ? LOW : HIGH);
   pendingAppUpdate[i] = false;
+  if (changed) showRelayNotice(relayIndex, on ? NOTICE_ON : NOTICE_OFF, SRC_APP);
 }
 
 void setPowerRelay(int relayIndex, bool on, uint8_t source) {
@@ -659,42 +693,300 @@ void readSensor() {
   }
 }
 
+// Pop up "RELAY n ON/OFF/PULSE" over the rotating pages for a few seconds
+void showRelayNotice(uint8_t relayIndex, uint8_t kind, uint8_t source) {
+  noticeRelay = relayIndex;
+  noticeKind = kind;
+  noticeSource = source;
+  noticeStart = millis();
+  noticeActive = true;
+  displayDirty = true;
+}
+
+// 0..1 progress of an animation that started at 'start'
+float animProgress(unsigned long start, unsigned long duration) {
+  unsigned long t = millis() - start;
+  if (t >= duration) return 1.0;
+  return (float)t / duration;
+}
+
+// Fast start, soft landing
+float easeOut(float p) {
+  float q = 1.0 - p;
+  return 1.0 - q * q * q;
+}
+
+// Inverted title bar with page dots on the right
+void drawHeader() {
+  display.fillRoundRect(0, 0, 128, 12, 3, WHITE);
+  display.setTextSize(1);
+  display.setTextColor(BLACK);
+  display.setCursor(4, 2);
+  if (currentPage == PAGE_NETWORK) display.print(F("NETWORK"));
+  else if (currentPage == PAGE_TEMP) display.print(F("TEMPERATURE"));
+  else display.print(F("HUMIDITY"));
+
+  for (uint8_t i = 0; i < PAGE_COUNT; i++) {
+    int x = 106 + i * 8;
+    if (i == currentPage) display.fillCircle(x, 5, 2, BLACK);
+    else display.drawCircle(x, 5, 2, BLACK);
+  }
+  display.setTextColor(WHITE);
+}
+
+// Big reading with a unit after it ("%" or a degree sign + "C")
+void drawBigValue(float value, bool isTemp, int ox) {
+  char buf[8];
+  if (isnan(value)) strcpy(buf, "--");
+  else dtostrf(value, 0, 1, buf);
+
+  display.setTextSize(3);
+  display.setCursor(ox + 30, 16);
+  display.print(buf);
+
+  int x = ox + 30 + strlen(buf) * 18 + 2;
+  display.setTextSize(2);
+  if (isTemp) {
+    display.drawCircle(x + 2, 18, 2, WHITE);
+    display.setCursor(x + 6, 16);
+    display.print('C');
+  } else {
+    display.setCursor(x, 16);
+    display.print('%');
+  }
+}
+
+// Status word under the reading plus a level bar that fills up (grow 0..1)
+void drawGauge(const __FlashStringHelper *label, float value, float maxValue, int ox, float grow) {
+  display.setTextSize(1);
+  display.setCursor(ox + 30, 43);
+  display.print(label);
+
+  display.drawRoundRect(ox + 30, 54, 96, 9, 2, WHITE);
+  if (!isnan(value)) {
+    int w = constrain((int)(value / maxValue * 92 * grow), 0, 92);
+    if (w > 0) display.fillRect(ox + 32, 56, w, 5, WHITE);
+  }
+}
+
+void drawNetworkContent(int ox, float grow) {
+  bool online = Blynk.connected();
+  unsigned long now = millis();
+
+  // Signal bars: build up one by one when online, a single bar sweeps while offline
+  uint8_t litBars = (uint8_t)ceil(grow * 4);
+  uint8_t scan = (now / 250) % 4;
+  for (uint8_t i = 0; i < 4; i++) {
+    int h = 6 + i * 5;
+    int x = ox + 4 + i * 7;
+    bool filled = online ? i < litBars : i == scan;
+    if (filled) display.fillRect(x, 38 - h, 5, h, WHITE);
+    else display.drawRect(x, 38 - h, 5, h, WHITE);
+  }
+
+  display.setTextSize(2);
+  display.setCursor(ox + 36, 16);
+  display.print(online ? F("ONLINE") : F("OFFLINE"));
+  display.setTextSize(1);
+  display.setCursor(ox + 36, 33);
+  if (online) {
+    display.print(F("Blynk connected"));
+  } else {
+    display.print(F("Reconnecting"));
+    for (uint8_t i = 0; i < (now / 400) % 4; i++) display.print('.');
+  }
+
+  for (int x = 0; x < 128; x += 3) display.drawPixel(ox + x, 43, WHITE);
+
+  display.setCursor(ox, 46);
+  display.print(F("IP  "));
+  display.print(Ethernet.localIP());
+  display.setCursor(ox, 56);
+  display.print(F("DNS "));
+  display.print(Ethernet.dnsServerIP());
+}
+
+void drawTempContent(int ox, float grow) {
+  // Thermometer, its liquid rising to the current reading (0-50 C, the DHT11 range)
+  display.drawRoundRect(ox + 9, 15, 9, 36, 4, WHITE);
+  display.fillCircle(ox + 13, 54, 7, WHITE);
+  if (!isnan(temperature)) {
+    int level = constrain((int)(temperature / 50.0 * 30 * grow), 0, 30);
+    display.fillRect(ox + 11, 49 - level, 5, level + 1, WHITE);
+  }
+  for (int y = 20; y <= 44; y += 6) display.drawFastHLine(ox + 19, y, 3, WHITE);  // scale ticks
+
+  drawBigValue(temperature, true, ox);
+
+  const __FlashStringHelper *label;
+  if (isnan(temperature)) label = F("NO READING");
+  else if (temperature < 18) label = F("COLD");
+  else if (temperature <= 27) label = F("COMFORTABLE");
+  else if (temperature <= 32) label = F("WARM");
+  else label = F("HOT");
+  drawGauge(label, temperature, 50, ox, grow);
+}
+
+void drawHumidityContent(int ox, float grow) {
+  // Water drop with a curved shine
+  display.fillTriangle(ox + 13, 18, ox + 4, 44, ox + 22, 44, WHITE);
+  display.fillCircle(ox + 13, 47, 9, WHITE);
+  display.drawCircleHelper(ox + 13, 47, 6, 8, BLACK);
+
+  drawBigValue(humidity, false, ox);
+
+  const __FlashStringHelper *label;
+  if (isnan(humidity)) label = F("NO READING");
+  else if (humidity < 30) label = F("DRY");
+  else if (humidity <= 60) label = F("COMFORTABLE");
+  else label = F("HUMID");
+  drawGauge(label, humidity, 100, ox, grow);
+}
+
+// Page body (everything below the title bar), shifted right by ox pixels
+void drawPageContent(uint8_t page, int ox, float grow) {
+  if (page == PAGE_NETWORK) drawNetworkContent(ox, grow);
+  else if (page == PAGE_TEMP) drawTempContent(ox, grow);
+  else drawHumidityContent(ox, grow);
+}
+
+void drawRelayNotice() {
+  unsigned long t = millis() - noticeStart;
+
+  // Pop-in: the frame zooms out from the centre before the content appears
+  if (t < noticePopIn) {
+    float e = easeOut((float)t / noticePopIn);
+    int w = 16 + (int)(112 * e);
+    int h = 8 + (int)(56 * e);
+    display.drawRoundRect(64 - w / 2, 32 - h / 2, w, h, 5, WHITE);
+    return;
+  }
+
+  display.drawRoundRect(0, 0, 128, 64, 5, WHITE);
+
+  // Time-left bar along the top edge
+  unsigned long left = t < noticeDuration ? noticeDuration - t : 0;
+  display.drawFastHLine(6, 2, (int)(116UL * left / noticeDuration), WHITE);
+
+  bool on = noticeKind != NOTICE_OFF;
+  bool lit = on;
+  if (noticeKind == NOTICE_PULSE) lit = (t / 250) % 2 == 0;  // PULSE: bulb flashes
+
+  // Light bulb: solid with pulsing rays when on, hollow when off
+  int cx = 20, cy = 20;
+  if (lit) {
+    int ray = (t / 300) % 2 == 0 ? 3 : 1;  // rays grow and shrink
+    display.fillCircle(cx, cy, 9, WHITE);
+    display.drawLine(cx, cy - 12, cx, cy - 12 - ray, WHITE);
+    display.drawLine(cx - 12, cy, cx - 12 - ray, cy, WHITE);
+    display.drawLine(cx + 12, cy, cx + 12 + ray, cy, WHITE);
+    display.drawLine(cx - 9, cy - 9, cx - 9 - ray + 1, cy - 9 - ray + 1, WHITE);
+    display.drawLine(cx + 9, cy - 9, cx + 9 + ray - 1, cy - 9 - ray + 1, WHITE);
+  } else {
+    display.drawCircle(cx, cy, 9, WHITE);
+  }
+  display.fillRect(cx - 4, cy + 10, 9, 2, WHITE);
+  display.fillRect(cx - 3, cy + 13, 7, 2, WHITE);
+
+  display.setTextSize(2);
+  display.setTextColor(WHITE);
+  display.setCursor(42, 5);
+  display.print(F("RELAY "));
+  display.print(noticeRelay + 1);
+
+  // State in an inverted pill for ON / PULSE, outlined for OFF
+  const __FlashStringHelper *state =
+    noticeKind == NOTICE_PULSE ? F("PULSE") : (on ? F("ON") : F("OFF"));
+  int len = noticeKind == NOTICE_PULSE ? 5 : (on ? 2 : 3);
+  int w = len * 12 + 8;
+  if (on) {
+    display.fillRoundRect(42, 23, w, 19, 4, WHITE);
+    display.setTextColor(BLACK);
+  } else {
+    display.drawRoundRect(42, 23, w, 19, 4, WHITE);
+  }
+  display.setCursor(46, 25);
+  display.print(state);
+  display.setTextColor(WHITE);
+
+  // Source of the change
+  display.setTextSize(1);
+  display.setCursor(6, 44);
+  display.print(F("by "));
+  if (noticeSource == SRC_APP) display.print(F("Blynk app"));
+  else if (noticeSource == SRC_IR) display.print(F("IR remote"));
+  else if (noticeSource == SRC_SWITCH) display.print(F("wall switch"));
+  else display.print(F("web app"));
+
+  // All 8 relays at a glance (filled = on), the changed one underlined
+  for (int i = 0; i < totalRelays; i++) {
+    int x = 8 + i * 14;
+    if (isRelayOn(i)) display.fillRect(x, 54, 10, 6, WHITE);
+    else display.drawRect(x, 54, 10, 6, WHITE);
+    if (i == noticeRelay) display.drawFastHLine(x, 61, 10, WHITE);
+  }
+}
+
 void lcdText() {
   display.clearDisplay();
   display.setTextColor(WHITE);
-  display.setTextSize(1);
 
-  display.setCursor(2, 0);
-  display.print(F("Blynk:"));
-  display.setCursor(60, 0);
-  display.print(Blynk.connected() ? F("ONLINE") : F("OFFLINE"));
+  if (noticeActive) {
+    drawRelayNotice();
+  } else {
+    float grow = easeOut(animProgress(pageEnterTime, growDuration));
+    int ox = 0;
+    if (sliding) ox = (int)(128 * (1.0 - easeOut(animProgress(pageEnterTime, slideDuration))));
 
-  display.setCursor(2, 15);
-  display.print(F("Humidity:"));
-  display.setCursor(80, 15);
-  if (isnan(humidity)) display.print(F("--"));
-  else display.print(humidity);
-  display.print(F("%"));
-
-  display.setCursor(2, 30);
-  display.print(F("Temperature:"));
-  display.setCursor(80, 30);
-  if (isnan(temperature)) display.print(F("--"));
-  else display.print(temperature);
-  display.print((char)247);
-  display.print(F("C"));
-
-  display.setCursor(2, 45);
-  display.print(F("DNS:"));
-  display.setCursor(60, 45);
-  display.print(Ethernet.dnsServerIP());
-
-  display.setCursor(2, 55);
-  display.print(F("IP Add:"));
-  display.setCursor(60, 55);
-  display.print(Ethernet.localIP());
+    // Old page slides out to the left while the new one slides in from the right
+    if (ox > 0) drawPageContent(previousPage, ox - 128, 1.0);
+    drawPageContent(currentPage, ox, grow);
+    drawHeader();  // title bar stays put on top
+  }
 
   display.display();
+}
+
+// Rotates the pages, runs the animations and expires the relay pop-up.
+// Draws at most one frame per call so the switches / IR / Blynk keep running.
+void updateDisplay() {
+  unsigned long now = millis();
+
+  if (noticeActive) {
+    if (now - noticeStart >= noticeDuration) {
+      noticeActive = false;
+      lastPageChange = now;  // give the current page its full time again
+      pageEnterTime = now;   // replay the gauge fill (no slide)
+      sliding = false;
+      displayDirty = true;
+    }
+  } else if (now - lastPageChange >= pageInterval) {
+    previousPage = currentPage;
+    currentPage = (currentPage + 1) % PAGE_COUNT;
+    lastPageChange = now;
+    pageEnterTime = now;
+    sliding = true;
+    displayDirty = true;
+  }
+
+  // Frame rate: fast while something moves, otherwise redraw only on a change
+  unsigned long frameGap = 0;  // 0 = nothing animating
+  if (noticeActive) frameGap = (now - noticeStart < noticePopIn) ? animFrameGap : noticeFrameGap;
+  else if (now - pageEnterTime < growDuration) frameGap = animFrameGap;
+  else if (currentPage == PAGE_NETWORK && !Blynk.connected()) frameGap = scanFrameGap;
+
+  if (!frameGap && wasAnimating) displayDirty = true;  // draw the final resting frame
+  wasAnimating = frameGap != 0;
+
+  if (!screenOn) return;
+
+  bool due = frameGap ? now - lastDisplayUpdate >= frameGap
+                      : displayDirty && now - lastDisplayUpdate >= displayMinGap;
+  if (due) {
+    lastDisplayUpdate = now;
+    displayDirty = false;
+    lcdText();
+  }
 }
 
 // ------------------------
@@ -721,6 +1013,7 @@ void setup() {
     for (;;);
   }
   Wire.setClock(400000); // faster I2C so display refreshes block the loop less
+  display.setTextWrap(false);  // sliding pages put text past the edge; clip it, don't wrap
 
   display.clearDisplay();
   display.drawBitmap(0, 0, image_data_LOGOarray, 128, 64, 1);
@@ -743,6 +1036,10 @@ void setup() {
   lastReconnectAttempt = millis();
 
   readSensor();
+
+  // First page animates in right after the logo
+  lastPageChange = millis();
+  pageEnterTime = millis();
 }
 
 void loop() {
@@ -782,10 +1079,6 @@ void loop() {
     readSensor();
   }
 
-  // Non-blocking display refresh, only when something changed
-  if (screenOn && displayDirty && millis() - lastDisplayUpdate >= displayInterval) {
-    lastDisplayUpdate = millis();
-    displayDirty = false;
-    lcdText();
-  }
+  // Rotating pages + relay pop-up, redrawn only when something changed
+  updateDisplay();
 }
