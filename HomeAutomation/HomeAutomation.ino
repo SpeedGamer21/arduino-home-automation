@@ -44,6 +44,17 @@ const unsigned int logPort = 5140;  // UDP port, same on both sides
 #error "Add #define LOCAL_CONTROL_KEY \"...\" to secrets.h (see secrets.example.h)"
 #endif
 
+// Wake-on-LAN: a magic packet broadcast on the LAN wakes the PC whose MAC is
+// WOL_MAC in secrets.h. Triggered from Blynk (V8), the IR remote or the web app.
+#ifndef WOL_MAC
+#error "Add #define WOL_MAC { 0x.., ... } to secrets.h (see secrets.example.h)"
+#endif
+const byte wolMac[6] = WOL_MAC;
+IPAddress wolBroadcast(255, 255, 255, 255);  // limited broadcast: needs no ARP, never leaves the LAN
+const unsigned int wolPort = 9;
+const unsigned long wolRepeatGuard = 2000;   // IR repeats / double taps send one packet
+unsigned long lastWolTime = 0;
+
 // Relay pins
 const int relayPins[]  = {23, 25, 27, 29, 37, 35, 33, 31};
 const int switchPins[] = {44, 42, 40, 38, 36, 34, 32, 30};
@@ -66,7 +77,8 @@ const unsigned long irCodes[] = {
 };
 const unsigned long irAllPowerCode = 0xE916FF00;  // relays 5-8 all on, or all off if all are on
 const unsigned long irScreenCode = 0xE31CFF00;    // OLED sleep / wake
-// Reserved, not used yet: 0xF609FF00, 0xE619FF00, 0xF20DFF00, 0xE718FF00,
+const unsigned long irWakeCode = 0xF609FF00;      // Wake-on-LAN
+// Reserved, not used yet: 0xE619FF00, 0xF20DFF00, 0xE718FF00,
 // 0xAD52FF00, 0xF708FF00, 0xA55AFF00
 
 DHT dht(DHTPIN, DHTTYPE);
@@ -198,7 +210,7 @@ const unsigned long noticeFrameGap = 100;   // pop-up: rays pulse, time bar shri
 const unsigned long scanFrameGap = 250;     // offline: signal bar sweep
 
 // Relay pop-up (shown over the pages when a relay changes)
-enum NoticeKind : uint8_t { NOTICE_PULSE, NOTICE_ON, NOTICE_OFF };
+enum NoticeKind : uint8_t { NOTICE_PULSE, NOTICE_ON, NOTICE_OFF, NOTICE_WAKE, NOTICE_WAKE_FAILED };
 bool noticeActive = false;
 unsigned long noticeStart = 0;
 const unsigned long noticeDuration = 3000;
@@ -225,7 +237,7 @@ unsigned long offlineSince = 0;
 // Events are queued in RAM and sent one at a time to the NAS, which acks each
 // one. Unacked events are resent, so events that happen while the LAN or the
 // ENC28J60 is down still arrive (with their original time) once it's back.
-enum EventType : uint8_t { EV_BOOT, EV_ONLINE, EV_OFFLINE, EV_ETH_REINIT, EV_MOMENTARY, EV_POWER, EV_DROPPED };
+enum EventType : uint8_t { EV_BOOT, EV_ONLINE, EV_OFFLINE, EV_ETH_REINIT, EV_MOMENTARY, EV_POWER, EV_DROPPED, EV_WOL };
 enum EventSource : uint8_t { SRC_APP, SRC_IR, SRC_SWITCH, SRC_WEB };
 
 struct LogEvent {
@@ -341,6 +353,32 @@ void toggleScreen() {
   if (screenOn) displayDirty = true;  // redraw with current values
 }
 
+// Magic packet: 6 x 0xFF, then the target MAC 16 times. Shares logUdp because
+// EthernetENC has only 2 UDP sockets; the web app's reply address is kept apart.
+// Returns false if WOL_MAC is still the all-zero placeholder or the send failed.
+bool sendWakeOnLan(uint8_t source) {
+  unsigned long now = millis();
+  if (lastWolTime && now - lastWolTime < wolRepeatGuard) return true;  // already sent
+  lastWolTime = now;
+
+  bool macSet = false;
+  for (uint8_t i = 0; i < 6; i++) {
+    if (wolMac[i]) macSet = true;
+  }
+
+  bool ok = false;
+  if (macSet && logUdp.beginPacket(wolBroadcast, wolPort)) {
+    for (uint8_t i = 0; i < 6; i++) logUdp.write((uint8_t)0xFF);
+    for (uint8_t i = 0; i < 16; i++) logUdp.write(wolMac, 6);
+    ok = logUdp.endPacket();
+  }
+
+  Serial.println(ok ? F("Wake-on-LAN packet sent") : F("Wake-on-LAN not sent"));
+  logEvent(EV_WOL, ok, source, macSet);
+  showRelayNotice(0, ok ? NOTICE_WAKE : NOTICE_WAKE_FAILED, source);
+  return ok;
+}
+
 // ------------------------
 // Blynk handlers
 // ------------------------
@@ -353,6 +391,8 @@ BLYNK_WRITE(V4) { setPowerRelayFromApp(0, param.asInt()); }
 BLYNK_WRITE(V5) { setPowerRelayFromApp(1, param.asInt()); }
 BLYNK_WRITE(V6) { setPowerRelayFromApp(2, param.asInt()); }
 BLYNK_WRITE(V7) { setPowerRelayFromApp(3, param.asInt()); }
+
+BLYNK_WRITE(V8) { if (param.asInt()) sendWakeOnLan(SRC_APP); }  // Wake-on-LAN
 
 BLYNK_CONNECTED() {
   for (int i = 0; i < numPowerRelays; i++) {
@@ -423,6 +463,11 @@ void checkIRRemote() {
         }
         return;
       }
+    }
+
+    if (receivedCode == irWakeCode) {
+      sendWakeOnLan(SRC_IR);  // has its own repeat guard
+      return;
     }
 
     if (receivedCode == irAllPowerCode || receivedCode == irScreenCode) {
@@ -559,6 +604,12 @@ void printEvent(const LogEvent &e) {
       logUdp.print(e.value);
       logUdp.print(F(" events lost (log queue full while NAS unreachable)"));
       break;
+    case EV_WOL:
+      if (e.a) logUdp.print(F("Wake-on-LAN sent by "));
+      else if (!e.value) logUdp.print(F("Wake-on-LAN not sent (set WOL_MAC in secrets.h), asked by "));
+      else logUdp.print(F("Wake-on-LAN FAILED (network busy), asked by "));
+      printSource(e.b);
+      break;
   }
 }
 
@@ -567,6 +618,7 @@ void printEvent(const LogEvent &e) {
 //   "C <key> <id> S"                 status only
 //   "C <key> <id> P <relay 1-4>"     pulse a momentary relay
 //   "C <key> <id> W <relay 5-8> <0|1>"  switch a power relay
+//   "C <key> <id> L"                 send the Wake-on-LAN packet
 // Reply: "R <id> <OK|ERR> <relay bits> <blynk 0|1> <uptime s> <temp> <hum>"
 void handleControl(char *msg) {
   char *key = strtok(msg + 2, " ");
@@ -585,6 +637,8 @@ void handleControl(char *msg) {
     if (isNew) triggerMomentaryRelay(relay - 1, SRC_WEB);
   } else if (*cmd == 'W' && relay > numMomentaryRelays && relay <= totalRelays && valueText) {
     if (isNew) setPowerRelay(relay - 1, atoi(valueText) != 0, SRC_WEB);
+  } else if (*cmd == 'L') {
+    if (isNew) ok = sendWakeOnLan(SRC_WEB);
   } else if (*cmd != 'S') {
     ok = false;
   }
@@ -868,9 +922,10 @@ void drawRelayNotice() {
   unsigned long left = t < noticeDuration ? noticeDuration - t : 0;
   display.drawFastHLine(6, 2, (int)(116UL * left / noticeDuration), WHITE);
 
-  bool on = noticeKind != NOTICE_OFF;
+  bool wake = noticeKind == NOTICE_WAKE || noticeKind == NOTICE_WAKE_FAILED;
+  bool on = noticeKind != NOTICE_OFF && noticeKind != NOTICE_WAKE_FAILED;
   bool lit = on;
-  if (noticeKind == NOTICE_PULSE) lit = (t / 250) % 2 == 0;  // PULSE: bulb flashes
+  if (noticeKind == NOTICE_PULSE || noticeKind == NOTICE_WAKE) lit = (t / 250) % 2 == 0;  // bulb flashes
 
   // Light bulb: solid with pulsing rays when on, hollow when off
   int cx = 20, cy = 20;
@@ -891,13 +946,21 @@ void drawRelayNotice() {
   display.setTextSize(2);
   display.setTextColor(WHITE);
   display.setCursor(42, 5);
-  display.print(F("RELAY "));
-  display.print(noticeRelay + 1);
+  if (wake) {
+    display.print(F("WAKE PC"));
+  } else {
+    display.print(F("RELAY "));
+    display.print(noticeRelay + 1);
+  }
 
-  // State in an inverted pill for ON / PULSE, outlined for OFF
-  const __FlashStringHelper *state =
-    noticeKind == NOTICE_PULSE ? F("PULSE") : (on ? F("ON") : F("OFF"));
-  int len = noticeKind == NOTICE_PULSE ? 5 : (on ? 2 : 3);
+  // State in an inverted pill for ON / PULSE / SENT, outlined for OFF / FAIL
+  const __FlashStringHelper *state;
+  int len;
+  if (noticeKind == NOTICE_WAKE) { state = F("SENT"); len = 4; }
+  else if (noticeKind == NOTICE_WAKE_FAILED) { state = F("FAIL"); len = 4; }
+  else if (noticeKind == NOTICE_PULSE) { state = F("PULSE"); len = 5; }
+  else if (on) { state = F("ON"); len = 2; }
+  else { state = F("OFF"); len = 3; }
   int w = len * 12 + 8;
   if (on) {
     display.fillRoundRect(42, 23, w, 19, 4, WHITE);
@@ -923,7 +986,7 @@ void drawRelayNotice() {
     int x = 8 + i * 14;
     if (isRelayOn(i)) display.fillRect(x, 54, 10, 6, WHITE);
     else display.drawRect(x, 54, 10, 6, WHITE);
-    if (i == noticeRelay) display.drawFastHLine(x, 61, 10, WHITE);
+    if (i == noticeRelay && !wake) display.drawFastHLine(x, 61, 10, WHITE);
   }
 }
 

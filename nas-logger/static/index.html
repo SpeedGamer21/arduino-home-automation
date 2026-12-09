@@ -415,27 +415,38 @@ function renderStatus() {
     if (r.momentary) {
       const btn = el("button", "btn primary", "Pulse");
       btn.disabled = !canControl;
-      btn.onclick = () => relayAction(btn, r, {}, "Sent");
+      btn.onclick = () => relayAction(btn, "api/relay/" + r.n, r.name, {}, "Sent");
       card.append(btn);
     } else {
       const row = el("div", "row2");
       const btn = el("button", "btn" + (r.on ? "" : " primary"), r.on ? "Turn off" : "Turn on");
       btn.disabled = !canControl;
-      btn.onclick = () => relayAction(btn, r, { on: !r.on }, r.on ? "Off" : "On");
+      btn.onclick = () => relayAction(btn, "api/relay/" + r.n, r.name, { on: !r.on }, r.on ? "Off" : "On");
       row.append(el("span", "led" + (r.on ? " on" : ""), r.on ? "ON" : "OFF"), btn);
       card.append(row);
     }
     grid.append(card);
   }
+
+  // Wake-on-LAN: the controller broadcasts the magic packet on the LAN
+  const wake = el("div", "card momentary");
+  wake.append(el("span", "num", "PC"));
+  const wakeHead = el("div");
+  wakeHead.append(el("div", "name", "Wake " + s.wakeName), el("div", "kind", "Wake-on-LAN"));
+  const wakeBtn = el("button", "btn primary", "Wake up");
+  wakeBtn.disabled = !canControl;
+  wakeBtn.onclick = () => relayAction(wakeBtn, "api/wake", "Wake " + s.wakeName, {}, "Sent");
+  wake.append(wakeHead, wakeBtn);
+  grid.append(wake);
 }
 
-async function relayAction(btn, relay, body, doneText) {
+async function relayAction(btn, path, name, body, doneText) {
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = "Sending…";
   try {
     // The reply is the controller's state right after the command
-    const newStatus = await api("api/relay/" + relay.n, {
+    const newStatus = await api(path, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     btn.textContent = doneText;
@@ -443,7 +454,7 @@ async function relayAction(btn, relay, body, doneText) {
   } catch (err) {
     btn.textContent = label;
     btn.disabled = false;
-    alert(relay.name + ": " + err.message);
+    alert(name + ": " + err.message);
   }
 }
 

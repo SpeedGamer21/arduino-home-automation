@@ -46,6 +46,7 @@ services:
       DEVICE_KEY: ${DEVICE_KEY:-}
       DEVICE_PORT: ${DEVICE_PORT:-5140}   # logPort in the sketch
       RELAY_NAMES: ${RELAY_NAMES:-}
+      WAKE_NAME: ${WAKE_NAME:-}           # PC woken by the Wake-on-LAN button
     volumes:
       - ./web_app.py:/app/web_app.py:ro
       - ./static:/app/static:ro

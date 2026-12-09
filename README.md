@@ -73,7 +73,8 @@ Board: Arduino Mega 2560.
 | `0xBF40FF00`, `0xBC43FF00`, `0xF807FF00`, `0xEA15FF00` | Pulse push relays 1, 2, 3, 4 |
 | `0xE916FF00` | Relays 5–8 all on, or all off if they're all on already. Push relays 1–4 are never triggered. |
 | `0xE31CFF00` | Put the OLED screen to sleep, or wake it |
-| `0xF609FF00`, `0xE619FF00`, `0xF20DFF00`, `0xE718FF00`, `0xAD52FF00`, `0xF708FF00`, `0xA55AFF00` | Reserved, no action yet |
+| `0xF609FF00` | Wake-on-LAN: wake the PC set in `WOL_MAC` |
+| `0xE619FF00`, `0xF20DFF00`, `0xE718FF00`, `0xAD52FF00`, `0xF708FF00`, `0xA55AFF00` | Reserved, no action yet |
 
 ### Blynk virtual pins
 
@@ -81,8 +82,13 @@ Board: Arduino Mega 2560.
 |---|---|
 | V0–V3 | Pulse relays 1–4 (push button) |
 | V4–V7 | Relays 5–8 on/off (switch) |
+| V8 | Wake-on-LAN (push button; any non-zero value sends the packet) |
 | V15 | Temperature (°C) |
 | V16 | Humidity (%) |
+
+### Wake-on-LAN
+
+The controller can wake a PC on the same LAN by broadcasting a magic packet (UDP port 9 to 255.255.255.255). Set the PC's wired MAC address in `WOL_MAC` in `secrets.h`, e.g. `{ 0x1C, 0x69, 0x7A, 0x12, 0x34, 0x56 }`. While it is all zeros, wake requests are logged as "not sent". Trigger it from Blynk (V8, add it as an integer 0–1 datastream), the IR remote (`0xF609FF00`), or the **Wake** card on the web app. On the PC, enable Wake-on-LAN in the BIOS/UEFI and on the network adapter (Windows: Device Manager → adapter → Power Management and Advanced → "Wake on Magic Packet"), and turn off Fast Startup.
 
 ## NAS event logger
 

@@ -16,6 +16,7 @@ Settings via environment variables:
   DEVICE_KEY    same value as LOCAL_CONTROL_KEY in secrets.h
   DEVICE_PORT   the controller's UDP port            (default: 5140, logPort)
   RELAY_NAMES   comma-separated names for relays 1-8 (default: Switch 1..8)
+  WAKE_NAME     name of the PC woken by Wake-on-LAN  (default: PC)
 """
 import hmac
 import io
@@ -48,6 +49,7 @@ MOMENTARY_RELAYS = 4  # relays 1-4 pulse, relays 5-8 toggle
 _names = [n.strip() for n in os.environ.get("RELAY_NAMES", "").split(",")]
 RELAY_NAMES = [(_names[i] if i < len(_names) and _names[i] else f"Switch {i + 1}")
                for i in range(TOTAL_RELAYS)]
+WAKE_NAME = os.environ.get("WAKE_NAME", "").strip() or "PC"
 
 DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 LINE_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})  (.*)")
@@ -198,7 +200,7 @@ def controller_status():
             status = {"configured": True, "reachable": False, "error": str(e)}
         cache_status(status)
     seen_ago = None if _last_seen is None else int(time.time() - _last_seen)
-    return {**status, "device": DEVICE_IP, "lastSeenAgo": seen_ago}
+    return {**status, "device": DEVICE_IP, "lastSeenAgo": seen_ago, "wakeName": WAKE_NAME}
 
 
 def set_relay(n, body):
@@ -214,9 +216,20 @@ def set_relay(n, body):
     else:
         return 'Expected {"on": true|false}'
 
+    return run_command(command, "The controller rejected the command")
+
+
+def wake_pc():
+    """Have the controller broadcast the Wake-on-LAN packet. Returns an error message or None."""
+    if not DEVICE_IP:
+        return "DEVICE_IP is not set"
+    return run_command("L", "Not sent: set WOL_MAC in secrets.h and re-flash the controller")
+
+
+def run_command(command, rejected_message):
     reply = device_request(command)
     if not reply.pop("ok"):
-        return "The controller rejected the command"
+        return rejected_message
     cache_status({"configured": True, "reachable": True, **reply})
     return None
 
@@ -367,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(path):
             return
         m = re.fullmatch(r"/api/relay/(\d+)", path)
-        if not m:
+        if not m and path != "/api/wake":
             return self.send_json({"error": "Not found"}, 404)
         # Plain HTML forms can't send JSON, so this also blocks cross-site form posts
         if not self.headers.get("Content-Type", "").startswith("application/json"):
@@ -380,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "Invalid JSON"}, 400)
 
         try:
-            error = set_relay(int(m[1]), body)
+            error = set_relay(int(m[1]), body) if m else wake_pc()
         except DeviceError as e:
             return self.send_json({"error": str(e)}, 504)
         if error:
